@@ -1,6 +1,6 @@
 # CSDirector TMC check (DIR-7201)
 
-`csdirector-database-tmc-check.ps1` tells you which projects conform: for every truss, the truss match code (TMC) inside the `.tdlTruss` file must agree with the database, both now and at the backup. Job Processor sends the file and Director shows the database, so when they disagree the two systems are working from different codes.
+`csdirector-database-tmc-check.ps1` tells you which projects conform: for every truss, the project files must agree with the database, both now and at the backup. The TMC comes from the `TrussMatchCode` field of `Trusses/generated/<name>.json` (the same field the project insights report compares), and the checksum from the MD5 of `Trusses/<name>.tdlTruss`.
 
 It only reads. It does not change either database or any project file.
 
@@ -40,10 +40,10 @@ One row per project: **State**, **What's off**, **Trusses** and **Hidden now**. 
 
 | State | Meaning |
 |---|---|
-| Inconsistent now | At least one current `.tdlTruss` and the current database disagree: TMC, file checksum, or a truss missing on one side. |
-| Inconsistent at backup | At least one `.tdlTruss` from the backup check-in had a different TMC than the backup database (the A65 pattern). |
+| Inconsistent now | At least one truss in the current archive disagrees with the current database: TMC, file checksum, or a truss missing on one side. |
+| Inconsistent at backup | At least one truss in the archive from the backup check-in had a different TMC than the backup database (the A65 pattern). |
 | Not comparable | The check could not be made. What's off says why: no archive matches a check-in, the project is missing from a database, or the TMC could not be read from the files. |
-| Conform | Every `.tdlTruss` agrees with its database, now and at the backup. |
+| Conform | Every truss in the archives agrees with its database (TMC and checksum), now and at the backup. |
 
 **Hidden now** counts trusses whose engineering Director hides today (sent TMC differs from DB TMC). It does not affect the state.
 
@@ -53,7 +53,7 @@ One row per truss, with the backup and current values side by side:
 
 | Column | Meaning |
 |---|---|
-| File TMC | The TMC inside `Trusses/<name>.tdlTruss`. Green when it equals the DB TMC on the same side, red when it differs. |
+| File TMC | `TrussMatchCode` from `Trusses/generated/<name>.json`. Green when it equals the DB TMC on the same side, red when it differs. |
 | DB TMC | `ComponentTruss.TrussMatchCode`. Blue on the current side when it changed since the backup. |
 | Sent TMC | `Component.SentToEngineeringTrussMatchCode`, recorded when the truss was sent and sealed. Green when it equals the DB TMC (engineering shown), amber when it differs (engineering hidden). |
 | Engineering | Transaction ID, sequence number and sent date. |
@@ -72,7 +72,7 @@ Without an exact match the project is **Not comparable**. On the project page th
 
 ## Good to know
 
-- **TMC inside the .tdlTruss.** The script reads the XML element or attribute named `TrussMatchCode` (any depth, case-insensitive). If your files use another name, run with `-TmcXmlName <name>`. If no file has the name, the report says so and the console lists the XML names that contain "match" (names only, never values).
+- **Where the file TMC comes from.** Only the top-level `TrussMatchCode` field of the generated JSON. A truss counts as in the archive when its `.tdlTruss` is there; a truss whose JSON is missing or has no `TrussMatchCode` makes the project Not comparable, and the report counts them.
 - **Old trusses.** Trusses with an analysis version below 2024.7.2.7 are not expected to have a `.tdlTruss` and are not flagged as missing (`-LegacyCutoffVersion` changes this).
 - **SQL login:** set `$env:CSD_SQL_PASSWORD` and pass `-SqlUser <login>`.
 - **Limit a run:** `-Limit 20` checks the first 20 projects.

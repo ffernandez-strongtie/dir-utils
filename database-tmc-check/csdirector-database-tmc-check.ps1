@@ -1,23 +1,27 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Read-only TMC check (DIR-7201). Shows which projects conform: for every truss, the truss match code
-(TMC) in the .tdlTruss file must agree with the database, both now and at the backup.
+Read-only TMC check (DIR-7201). Shows which projects conform: for every truss, the project files
+must agree with the database, both now and at the backup.
 .DESCRIPTION
 Per database it reads two codes:
   DB TMC    ComponentTruss.TrussMatchCode            (the truss as it is in that database)
   Sent TMC  Component.SentToEngineeringTrussMatchCode (recorded when the truss was sent and sealed)
-From the archives it reads the TMC inside Trusses/<name>.tdlTruss (the file Job Processor sends)
-and the file's MD5, which Director compares with ComponentHeader.TrussFileCheckSum.
+From each archive it reads, per truss:
+  File TMC       the TrussMatchCode field of Trusses/generated/<name>.json (the same field the
+                 database-project-insights report compares with the database)
+  File checksum  the MD5 of Trusses/<name>.tdlTruss, which Director compares with
+                 ComponentHeader.TrussFileCheckSum (the check that starts Refresh Trusses)
+The .tdlTruss files define which trusses exist in the archive; a JSON with no .tdlTruss is ignored.
 
 Archives: backup = the .csdproj whose timestamp equals the backup database's Project.FilesCheckInId;
 current = the one that equals the current database's FilesCheckInId.
 
 Project states:
-  Inconsistent now        a current .tdlTruss and the current database disagree (TMC, checksum or a missing truss)
-  Inconsistent at backup  a backup-time .tdlTruss and the backup database disagreed on the TMC
+  Inconsistent now        current files and the current database disagree (TMC, checksum or a missing truss)
+  Inconsistent at backup  files from the backup check-in and the backup database disagreed on the TMC
   Not comparable          the check could not be made (no matching archive, project missing from a database,
-                          TMC not readable in the files)
+                          no TrussMatchCode in the generated JSON)
   Conform                 none of the above
 
 Writes index.html (one row per project), projects\<project>.html (one row per truss) and all-trusses.csv.
@@ -26,8 +30,6 @@ Nothing is written to the databases or the archives.
 .\csdirector-database-tmc-check.ps1
 .EXAMPLE
 .\csdirector-database-tmc-check.ps1 -BackupDatabase CSDatabaseServer1025 -ProjectId S-1054,S-1193
-.EXAMPLE
-.\csdirector-database-tmc-check.ps1 -TmcXmlName MatchCode
 #>
 [CmdletBinding()]
 param(
@@ -38,7 +40,6 @@ param(
  [string]$SqlUser,
  [string[]]$ProjectId,
  [string]$OutputDirectory=(Join-Path (Get-Location).Path 'output-tmc-check'),
- [string]$TmcXmlName='TrussMatchCode',
  [ValidatePattern('^\d+(\.\d+){0,3}$')][string]$LegacyCutoffVersion='2024.7.2.7',
  [ValidateRange(0,2147483647)][int]$Limit=0
 )
@@ -48,10 +49,10 @@ $Inv=[Globalization.CultureInfo]::InvariantCulture
 
 # Project states, in sort order.
 $States=[ordered]@{
- 'Now'      =@('Inconsistent now','bad','At least one current .tdlTruss and the current database disagree: TMC, file checksum, or a truss missing on one side. Job Processor sends the file; Director shows the database.')
- 'Backup'   =@('Inconsistent at backup','bad','At least one .tdlTruss from the backup check-in had a different TMC than the backup database (the A65 pattern). CS Engineer may already hold the file code.')
- 'NC'       =@('Not comparable','na','The check could not be made: no archive matches a check-in, the project is missing from a database, or the TMC could not be read from the files. What''s off says which.')
- 'Conform'  =@('Conform','ok','Every .tdlTruss agrees with its database, now and at the backup.')
+ 'Now'      =@('Inconsistent now','bad','At least one truss in the current archive disagrees with the current database: TMC (generated JSON), file checksum (.tdlTruss), or a truss missing on one side.')
+ 'Backup'   =@('Inconsistent at backup','bad','At least one truss in the archive from the backup check-in had a different TMC (generated JSON) than the backup database (the A65 pattern).')
+ 'NC'       =@('Not comparable','na','The check could not be made: no archive matches a check-in, the project is missing from a database, or the generated JSON has no TrussMatchCode for a truss. What''s off says which.')
+ 'Conform'  =@('Conform','ok','Every truss in the archives agrees with its database (TMC and checksum), now and at the backup.')
 }
 # Truss issues (facts that make a project inconsistent).
 $IssueText=[ordered]@{
@@ -131,95 +132,52 @@ function Select-Archive($archives,$checkIn,[string]$side){
  return [pscustomobject]@{Archive=$null;Exact=$false;How=$what}
 }
 
-function New-XmlSettings{
- $s=[Xml.XmlReaderSettings]::new()
- $s.DtdProcessing=[Xml.DtdProcessing]::Ignore;$s.XmlResolver=$null;$s.IgnoreComments=$true;$s.IgnoreWhitespace=$true
- return $s
-}
-
-# Reads every element or attribute named $tmcName (case-insensitive, any depth).
-function Read-TdlTmc([byte[]]$bytes,[string]$tmcName){
- $values=[Collections.Generic.List[string]]::new()
- $err=$null
- $ms=[IO.MemoryStream]::new($bytes)
- try{
-  $r=[Xml.XmlReader]::Create($ms,(New-XmlSettings))
-  try{
-   while($r.Read()){
-    if($r.NodeType -ne [Xml.XmlNodeType]::Element){continue}
-    $isMatch=[string]::Equals($r.LocalName,$tmcName,[StringComparison]::OrdinalIgnoreCase)
-    $empty=$r.IsEmptyElement
-    if($r.HasAttributes){
-     while($r.MoveToNextAttribute()){
-      if([string]::Equals($r.LocalName,$tmcName,[StringComparison]::OrdinalIgnoreCase)){$v=$r.Value.Trim();if($v){$values.Add($v)}}
-     }
-     [void]$r.MoveToElement()
-    }
-    if($isMatch -and -not $empty){
-     $depth=$r.Depth;$sb=[Text.StringBuilder]::new()
-     while($r.Read()){
-      if($r.NodeType -eq [Xml.XmlNodeType]::EndElement -and $r.Depth -eq $depth){break}
-      if($r.NodeType -eq [Xml.XmlNodeType]::Text -or $r.NodeType -eq [Xml.XmlNodeType]::CDATA){[void]$sb.Append($r.Value)}
-     }
-     $v=$sb.ToString().Trim();if($v){$values.Add($v)}
-    }
-   }
-  }finally{$r.Dispose()}
- }catch [Xml.XmlException]{$err='not readable as XML'}
- finally{$ms.Dispose()}
- $distinct=@($values | Sort-Object -Unique)
- $first=$null;if($values.Count){$first=$values[0]}
- return [pscustomobject]@{Value=$first;Distinct=$distinct.Count;Error=$err}
-}
-
-# Element and attribute names that contain "match" (names only, never values).
-function Get-XmlNameHints([byte[]]$bytes){
- $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
- $ms=[IO.MemoryStream]::new($bytes)
- try{
-  $r=[Xml.XmlReader]::Create($ms,(New-XmlSettings))
-  try{
-   while($r.Read()){
-    if($r.NodeType -ne [Xml.XmlNodeType]::Element){continue}
-    if($r.LocalName -match '(?i)match'){[void]$names.Add($r.LocalName)}
-    if($r.HasAttributes){while($r.MoveToNextAttribute()){if($r.LocalName -match '(?i)match'){[void]$names.Add('@'+$r.LocalName)}};[void]$r.MoveToElement()}
-   }
-  }finally{$r.Dispose()}
- }catch{}finally{$ms.Dispose()}
- return ,@($names)
-}
-
 function ReadEntryBytes($entry){
  $s=$entry.Open();$ms=[IO.MemoryStream]::new()
  try{$s.CopyTo($ms)}finally{$s.Dispose()}
  return ,$ms.ToArray()
 }
 
-$script:Stats=@{FilesRead=0;TmcFound=0;TmcMissing=0;XmlErrors=0}
-$script:NameHints=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$script:HintFiles=0
+# TrussMatchCode from Trusses/generated/<name>.json, read the same way as the insights script.
+function Read-JsonTmc($entry){
+ try{
+  $s=$entry.Open();$r=[IO.StreamReader]::new($s,[Text.Encoding]::UTF8,$true)
+  try{$text=$r.ReadToEnd()}finally{$r.Dispose()}
+  $j=$text | ConvertFrom-Json
+ }catch{return [pscustomobject]@{Value=$null;Error='generated JSON not readable'}}
+ $p=$null;if($null -ne $j){$p=$j.PSObject.Properties['TrussMatchCode']}
+ if($null -eq $p){return [pscustomobject]@{Value=$null;Error='generated JSON has no TrussMatchCode'}}
+ $v=NormTmc $p.Value
+ if(-not $v){return [pscustomobject]@{Value=$null;Error='generated JSON TrussMatchCode is empty'}}
+ return [pscustomobject]@{Value=$v;Error=$null}
+}
 
-function Read-ArchiveTrusses([string]$path,[string]$tmcName){
+$script:Stats=@{TrussFiles=0;TmcFound=0;JsonMissing=0;TmcMissing=0}
+
+# One entry per Trusses/<name>.tdlTruss: its MD5, and the TMC from the matching generated JSON.
+function Read-ArchiveTrusses([string]$path){
  $out=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+ $json=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+ $tdl=[Collections.Generic.List[object]]::new()
  $zip=[IO.Compression.ZipFile]::OpenRead($path)
  try{
   foreach($e in $zip.Entries){
+   $m=[regex]::Match($e.FullName,'(?i)^Trusses[/\\]generated[/\\](.+)\.json$')
+   if($m.Success){$json[$m.Groups[1].Value]=$e;continue}
    $m=[regex]::Match($e.FullName,'(?i)^Trusses[/\\]([^/\\]+)\.tdlTruss$')
-   if(-not $m.Success){continue}
-   $name=$m.Groups[1].Value
-   $bytes=ReadEntryBytes $e
+   if($m.Success){$tdl.Add(@($m.Groups[1].Value,$e))}
+  }
+  foreach($pair in $tdl){
+   $name=$pair[0]
+   if($out.ContainsKey($name)){$out[$name].Duplicate=$true;continue}
+   $bytes=ReadEntryBytes $pair[1]
    $md5=[Security.Cryptography.MD5]::Create()
    try{$sum=([BitConverter]::ToString($md5.ComputeHash($bytes))) -replace '-',''}finally{$md5.Dispose()}
-   $t=Read-TdlTmc $bytes $tmcName
-   $script:Stats.FilesRead++
-   if($t.Error){$script:Stats.XmlErrors++}
-   elseif($t.Value){$script:Stats.TmcFound++}
-   else{
-    $script:Stats.TmcMissing++
-    if($script:HintFiles -lt 3){foreach($h in (Get-XmlNameHints $bytes)){[void]$script:NameHints.Add($h)};$script:HintFiles++}
-   }
-   if($out.ContainsKey($name)){$out[$name].Duplicate=$true;continue}
-   $out[$name]=[pscustomobject]@{Md5=$sum;Tmc=$t.Value;Distinct=$t.Distinct;Error=$t.Error;Duplicate=$false}
+   $script:Stats.TrussFiles++
+   if($json.ContainsKey($name)){$t=Read-JsonTmc $json[$name]}
+   else{$t=[pscustomobject]@{Value=$null;Error='no generated JSON for this truss'};$script:Stats.JsonMissing++}
+   if($t.Value){$script:Stats.TmcFound++}else{$script:Stats.TmcMissing++}
+   $out[$name]=[pscustomobject]@{Md5=$sum;Tmc=$t.Value;Error=$t.Error;Duplicate=$false}
   }
  }finally{$zip.Dispose()}
  return ,$out
@@ -272,7 +230,7 @@ function Group-ByName($rows){
 }
 function Plural([int]$n,[string]$one){if($n -eq 1){return "1 truss: $one"};return "$n trusses: $one"}
 
-function Invoke-ProjectAnalysis([string]$number,$curRows,$bkRows,$curCheckIn,$bkCheckIn,[bool]$inCurrent,[bool]$inBackup,$archives,$log,[string]$tmcName){
+function Invoke-ProjectAnalysis([string]$number,$curRows,$bkRows,$curCheckIn,$bkCheckIn,[bool]$inCurrent,[bool]$inBackup,$archives,$log){
  $bkSel=Select-Archive $archives $bkCheckIn 'backup'
  $curSel=Select-Archive $archives $curCheckIn 'current'
  $readErr=@{}
@@ -281,7 +239,7 @@ function Invoke-ProjectAnalysis([string]$number,$curRows,$bkRows,$curCheckIn,$bk
   if($null -eq $sel.Archive){return $null}
   $p=$sel.Archive.Path
   if(-not $cache.ContainsKey($p)){
-   try{$cache[$p]=Read-ArchiveTrusses $p $tmcName}
+   try{$cache[$p]=Read-ArchiveTrusses $p}
    catch{$cache[$p]=$null;$readErr[$label]=$_.Exception.Message}
   }
   return $cache[$p]
@@ -305,9 +263,7 @@ function Invoke-ProjectAnalysis([string]$number,$curRows,$bkRows,$curCheckIn,$bk
   $bf=$null;if($bkFiles -and $bkFiles.ContainsKey($name)){$bf=$bkFiles[$name]}
   foreach($pair in @(@('current',$cf),@('backup',$bf))){
    $f=$pair[1];if($null -eq $f){continue}
-   if($f.Error){$notes.Add($pair[0]+' .tdlTruss '+$f.Error)}
-   elseif(-not $f.Tmc){$notes.Add($pair[0]+' .tdlTruss has no '+$tmcName)}
-   if($f.Distinct -gt 1){$notes.Add($pair[0]+' .tdlTruss has '+$f.Distinct+' different '+$tmcName+' values, first shown')}
+   if($f.Error){$notes.Add($pair[0]+': '+$f.Error)}
    if($f.Duplicate){$notes.Add($pair[0]+' archive has the .tdlTruss more than once')}
   }
   if($cr -and $br -and $cr.Key -and $br.Key -and -not (SameText $cr.Key $br.Key)){$notes.Add('different ComponentHeaderKey in backup and current (truss re-created?)')}
@@ -345,7 +301,7 @@ function Invoke-ProjectAnalysis([string]$number,$curRows,$bkRows,$curCheckIn,$bk
  # What's off: issue counts first, then why a check could not be made.
  $off=[Collections.Generic.List[string]]::new()
  foreach($k in $IssueText.Keys){if($count[$k] -gt 0){$off.Add((Plural $count[$k] $IssueText[$k][0]))}}
- if($count.TmcUnread -gt 0){$off.Add((Plural $count.TmcUnread ('TMC not readable in the .tdlTruss ('+$tmcName+')')))}
+ if($count.TmcUnread -gt 0){$off.Add((Plural $count.TmcUnread 'no TrussMatchCode from the generated JSON (missing, unreadable or no field)'))}
  $nowIssues=$count.NowTmc+$count.NowSum+$count.NoFile+$count.NoDb
  $curOk=$inCurrent -and $null -ne $curSel.Archive -and $curSel.Exact -and -not $readErr.ContainsKey('current')
  $bkOk=$inBackup -and $null -ne $bkSel.Archive -and -not $readErr.ContainsKey('backup')
@@ -424,8 +380,8 @@ function Footer-Html{
  $items=foreach($k in $States.Keys){'<dt>'+(StateBadge $k)+'</dt><dd>'+(Esc $States[$k][2])+'</dd>'}
  '<footer><h3 style="margin:0">How to read this report</h3>'+
  '<dl>'+($items -join '')+'</dl>'+
- '<p><b>DB TMC</b> = ComponentTruss.TrussMatchCode. <b>Sent TMC</b> = Component.SentToEngineeringTrussMatchCode, recorded when the truss was sent and sealed. <b>File TMC</b> = the '+(Esc $TmcXmlName)+' value inside Trusses/&lt;name&gt;.tdlTruss, the file Job Processor sends. <b>File checksum</b> = MD5 of the .tdlTruss against ComponentHeader.TrussFileCheckSum (the check that starts Refresh Trusses). <b>Hidden now</b> = trusses with engineering data whose sent TMC differs from the DB TMC in the current database, so Director hides their engineering; it does not affect the state.</p>'+
- '<p><b>Archives:</b> backup = the .csdproj whose timestamp equals the backup Project.FilesCheckInId; current = the one that equals the current FilesCheckInId. Without an exact match the project is not comparable (the latest archive is still shown on the project page). Trusses below '+(Esc $LegacyCutoffVersion)+' are not expected to have a .tdlTruss.</p>'+
+ '<p><b>DB TMC</b> = ComponentTruss.TrussMatchCode. <b>Sent TMC</b> = Component.SentToEngineeringTrussMatchCode, recorded when the truss was sent and sealed. <b>File TMC</b> = the TrussMatchCode field of Trusses/generated/&lt;name&gt;.json in the archive (the same field the project insights report compares). <b>File checksum</b> = MD5 of the .tdlTruss against ComponentHeader.TrussFileCheckSum (the check that starts Refresh Trusses). <b>Hidden now</b> = trusses with engineering data whose sent TMC differs from the DB TMC in the current database, so Director hides their engineering; it does not affect the state.</p>'+
+ '<p><b>Archives:</b> backup = the .csdproj whose timestamp equals the backup Project.FilesCheckInId; current = the one that equals the current FilesCheckInId. Without an exact match the project is not comparable (the latest archive is still shown on the project page). A truss counts as in the archive when its Trusses/&lt;name&gt;.tdlTruss is there. Trusses below '+(Esc $LegacyCutoffVersion)+' are not expected to have one.</p>'+
  '<p><b>Colours on project pages:</b> <span class="c-ok" style="padding:0 6px">green</span> agrees, or engineering shown &middot; <span class="c-bad" style="padding:0 6px">red</span> differs &middot; <span class="c-warn" style="padding:0 6px">amber</span> engineering hidden (sent TMC &ne; DB TMC) &middot; <span class="c-info" style="padding:0 6px">blue</span> changed since the backup, or restored by the script &middot; <span class="c-na" style="padding:0 6px">grey</span> not available. The File TMC cell is coloured by File TMC vs DB TMC on the same side. TMCs show 4 characters; tick "Full TMC" or hover for the whole code. Codes are compared case-insensitively.</p></footer>'
 }
 
@@ -579,7 +535,7 @@ function Get-RestoreLog{
 function Invoke-Main{
  Write-Host ''
  Write-Host 'CSDirector: TMC check (DIR-7201)' -ForegroundColor Cyan
- Write-Host 'Checks that every .tdlTruss TMC agrees with the database, now and at the backup.'
+ Write-Host 'Checks that the project files agree with the database (TMC and checksum), now and at the backup.'
  Write-Host ('Authentication: '+$(if($SqlUser){'SQL login ('+$SqlUser+')'}else{'Windows'})+'. Databases and archives are read only.')
  Write-Host 'Press Enter to accept each default shown in brackets. Command-line values skip their prompts.'
  Write-Host ''
@@ -678,7 +634,7 @@ function Invoke-Main{
      $br=@();if($bkT.ContainsKey($number)){$br=$bkT[$number]}
      $ccheck=$null;if($curCi.ContainsKey($number)){$ccheck=$curCi[$number]}
      $bcheck=$null;if($bkCi.ContainsKey($number)){$bcheck=$bkCi[$number]}
-     $o=Invoke-ProjectAnalysis $number $cr $br $ccheck $bcheck $curCi.ContainsKey($number) $bkCi.ContainsKey($number) $archives $log $TmcXmlName
+     $o=Invoke-ProjectAnalysis $number $cr $br $ccheck $bcheck $curCi.ContainsKey($number) $bkCi.ContainsKey($number) $archives $log
      Write-ProjectPage $o (Join-Path $projDir ((SafeName $number)+'.html')) $runInfo
      foreach($line in (CsvRows $o)){$csv.WriteLine($line)}
      $o.Trusses=$null   # the index only needs the counts
@@ -690,21 +646,16 @@ function Invoke-Main{
 
   $banner=''
   if($sameDb){$banner+='<div class="note"><b>Backup and current are the same database ('+(Esc $Database)+').</b> Both sides show the same database values, so "Inconsistent at backup" and "TMC changed since backup" are not meaningful in this run. The file-vs-database check against the current archive still is.</div>'}
-  if($script:Stats.FilesRead -gt 0 -and $script:Stats.TmcFound -eq 0){
-   $hint=if($script:NameHints.Count){' XML names containing "match" in the first files: '+(Esc ((@($script:NameHints) | Sort-Object) -join ', '))+'. Run again with -TmcXmlName &lt;name&gt;.'}else{' No XML names containing "match" were found.'}
-   $banner+='<div class="note bad"><b>No TMC was found in any .tdlTruss under the name "'+(Esc $TmcXmlName)+'".</b> No file TMC could be compared, so no project can conform.'+$hint+'</div>'
-  }elseif($script:Stats.TmcMissing -gt 0){$banner+='<div class="note">'+$script:Stats.TmcMissing+' of '+$script:Stats.FilesRead+' .tdlTruss files have no "'+(Esc $TmcXmlName)+'" value.</div>'}
-  if($script:Stats.XmlErrors -gt 0){$banner+='<div class="note">'+$script:Stats.XmlErrors+' .tdlTruss files could not be read as XML.</div>'}
+  if($script:Stats.TrussFiles -gt 0 -and $script:Stats.TmcFound -eq 0){$banner+='<div class="note bad"><b>No TrussMatchCode was found in any generated JSON.</b> No file TMC could be compared, so no project can conform.</div>'}
+  elseif($script:Stats.TmcMissing -gt 0){$banner+='<div class="note">'+$script:Stats.TmcMissing+' of '+$script:Stats.TrussFiles+' trusses have no TrussMatchCode in their generated JSON ('+$script:Stats.JsonMissing+' have no generated JSON at all).</div>'}
   Write-IndexPage $results (Join-Path $outDir 'index.html') $runInfo $banner
  }finally{$script:Conn.Dispose()}
 
  Write-Host ''
  Write-Host 'Done.' -ForegroundColor Green
  foreach($k in $States.Keys){$n=@($results | Where-Object {$_.State -eq $k}).Count;Write-Host ('  {0,-24} {1}' -f $States[$k][0],$n)}
- Write-Host ('  .tdlTruss files read: '+$script:Stats.FilesRead+', TMC found in '+$script:Stats.TmcFound)
- if($script:Stats.FilesRead -gt 0 -and $script:Stats.TmcFound -eq 0){
-  Write-Warning ("No TMC found under the XML name '"+$TmcXmlName+"'. Names containing 'match': "+$(if($script:NameHints.Count){(@($script:NameHints) | Sort-Object) -join ', '}else{'none'})+'. Use -TmcXmlName.')
- }
+ Write-Host ('  Trusses in archives: '+$script:Stats.TrussFiles+', TrussMatchCode found in the generated JSON for '+$script:Stats.TmcFound)
+ if($script:Stats.TmcMissing -gt 0){Write-Warning ($script:Stats.TmcMissing.ToString()+' trusses have no TrussMatchCode in their generated JSON ('+$script:Stats.JsonMissing+' have no generated JSON).')}
  $index=Join-Path $outDir 'index.html'
  Write-Host ('Report: '+$index)
  Write-Host ('Open it: '+([Uri]([IO.Path]::GetFullPath($index))).AbsoluteUri)
