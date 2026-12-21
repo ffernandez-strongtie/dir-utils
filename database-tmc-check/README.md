@@ -23,7 +23,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
    - Projects folder `[C:\SST\Server\Projects]`
    - SQL server / instance `[.\SST]`
    - Current database name `[CSDatabaseServer]`
-   - Backup database name (required), for example `CSDatabaseServer1025`
+   - Backup database name (required), for example `CSDatabaseServer1025`. It can be the same as the current database; both sides then show the same database.
    - Project numbers, comma separated `[all]`
    - Output folder base
 4. Open `index.html` in the new `output-tmc-check-<timestamp>` folder.

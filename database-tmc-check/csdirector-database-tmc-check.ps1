@@ -609,7 +609,8 @@ function Invoke-Main{
  if($ProjectId){$script:ProjectId=@($ProjectId | ForEach-Object {$_ -split '[,;\s]+'} | Where-Object {$_})}
  if($Server -ieq 'SST'){$script:Server='.\SST'}
  if(-not $BackupDatabase){throw 'The backup database name is required.'}
- if($BackupDatabase -ieq $Database){throw 'The backup database must be a different database from the current one.'}
+ $sameDb=($BackupDatabase -ieq $Database)
+ if($sameDb){Write-Warning ("The backup and current database are both '"+$Database+"'. Both sides show the same database values, so 'Inconsistent at backup' and 'TMC changed since backup' are not meaningful in this run.")}
 
  $builder=[Data.SqlClient.SqlConnectionStringBuilder]::new()
  $builder['Data Source']=$Server;$builder['Initial Catalog']=$Database;$builder['Application Name']='csdirector-database-tmc-check';$builder['ApplicationIntent']='ReadOnly'
@@ -688,6 +689,7 @@ function Invoke-Main{
   }finally{$csv.Dispose();Write-Progress -Activity 'TMC check' -Completed}
 
   $banner=''
+  if($sameDb){$banner+='<div class="note"><b>Backup and current are the same database ('+(Esc $Database)+').</b> Both sides show the same database values, so "Inconsistent at backup" and "TMC changed since backup" are not meaningful in this run. The file-vs-database check against the current archive still is.</div>'}
   if($script:Stats.FilesRead -gt 0 -and $script:Stats.TmcFound -eq 0){
    $hint=if($script:NameHints.Count){' XML names containing "match" in the first files: '+(Esc ((@($script:NameHints) | Sort-Object) -join ', '))+'. Run again with -TmcXmlName &lt;name&gt;.'}else{' No XML names containing "match" were found.'}
    $banner+='<div class="note bad"><b>No TMC was found in any .tdlTruss under the name "'+(Esc $TmcXmlName)+'".</b> No file TMC could be compared, so no project can conform.'+$hint+'</div>'
